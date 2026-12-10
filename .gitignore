@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+datos_publicos/
+.cache/
+.streamlit/secrets.toml
+*.log

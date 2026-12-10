@@ -1,0 +1,127 @@
+{
+  "version": 1,
+  "description": "Respaldo histórico pequeño verificado en las páginas oficiales el 10 de diciembre de 2026. No se presenta como una descarga en vivo. Las fechas sin hora se marcan time_known=false. Se usa únicamente si falla la consulta y no hay caché local.",
+  "sources": {
+    "fed_news": {
+      "verified_on": "2026-12-10",
+      "verification_url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261209a.htm",
+      "payload": {
+        "articles": [
+          {
+            "id": "dd66ceff57f6ca3b22c7",
+            "title": "La Fed sube 25 pb el rango objetivo a 4,00%–4,25%",
+            "summary": "El FOMC anunció un alza de 25 puntos base. El rango objetivo de la tasa de fondos federales quedó en 4,00%–4,25%.",
+            "source": "Fed",
+            "url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261209a.htm",
+            "published_at": "2026-12-09T14:00:00-05:00",
+            "category": "Tasas de interés",
+            "country": "Estados Unidos",
+            "channels": [
+              "Tasas de interés",
+              "Bonos",
+              "Dólar"
+            ],
+            "relevance": "Alta",
+            "evidence": "Fuente oficial",
+            "time_known": true,
+            "date_precision": "datetime",
+            "actual_lower_pct": 4.0,
+            "actual_upper_pct": 4.25,
+            "change_bp": 25
+          }
+        ],
+        "events": []
+      }
+    },
+    "bcch_news": {
+      "verified_on": "2026-12-10",
+      "verification_urls": [
+        "https://www.bcentral.cl/web/banco-central/contenido/-/detalle/prensa/nota-de-prensa/banco-central-publica-resultados-de-encuesta-de-determinantes-y-expectativas-de-precios-del-trimestre-movil-agosto-septiembre-octubre-2026",
+        "https://www.bcentral.cl/web/banco-central/contenido/-/detalle/prensa/nota-de-prensa/imacec-octubre-2026"
+      ],
+      "payload": {
+        "articles": [
+          {
+            "id": "d7eac57de76485c97111",
+            "title": "BCCh publica la encuesta de expectativas de precios de las empresas",
+            "summary": "La EDEP del trimestre móvil agosto–octubre de 2026 informa medianas de inflación esperada de 4,0% a 12 meses y 3,5% a 24 meses. Son expectativas de empresas encuestadas.",
+            "source": "Banco Central de Chile",
+            "url": "https://www.bcentral.cl/web/banco-central/contenido/-/detalle/prensa/nota-de-prensa/banco-central-publica-resultados-de-encuesta-de-determinantes-y-expectativas-de-precios-del-trimestre-movil-agosto-septiembre-octubre-2026",
+            "published_at": "2026-12-03T00:00:00-03:00",
+            "category": "Expectativas",
+            "country": "Chile",
+            "channels": [
+              "Inflación",
+              "Tasas de interés"
+            ],
+            "relevance": "Alta",
+            "evidence": "Fuente oficial",
+            "time_known": false,
+            "date_precision": "day"
+          },
+          {
+            "id": "85e8dfc6d48097ed6789",
+            "title": "Imacec de octubre de 2026: caída interanual de 1,7%",
+            "summary": "El BCCh publicó una variación anual preliminar de −1,7%. La serie desestacionalizada disminuyó 0,1% frente al mes anterior.",
+            "source": "Banco Central de Chile",
+            "url": "https://www.bcentral.cl/web/banco-central/contenido/-/detalle/prensa/nota-de-prensa/imacec-octubre-2026",
+            "published_at": "2026-12-01T00:00:00-03:00",
+            "category": "Actividad",
+            "country": "Chile",
+            "channels": [
+              "Actividad",
+              "Tasas de interés"
+            ],
+            "relevance": "Alta",
+            "evidence": "Fuente oficial",
+            "time_known": false,
+            "date_precision": "day"
+          }
+        ],
+        "events": []
+      }
+    },
+    "bcch_calendar": {
+      "verified_on": "2026-12-10",
+      "verification_url": "https://www.bcentral.cl/noticias-y-publicaciones/prensa/calendario-de-politica-monetaria-y-financiera",
+      "payload": {
+        "articles": [],
+        "events": [
+          {
+            "id": "f888c48f8a4f9c2545e9",
+            "title": "Decisión de política monetaria del BCCh (RPM)",
+            "source": "Banco Central de Chile",
+            "url": "https://www.bcentral.cl/noticias-y-publicaciones/prensa/calendario-de-politica-monetaria-y-financiera",
+            "event_date": "2026-12-15",
+            "time_known": false,
+            "category": "Tasas de interés",
+            "country": "Chile",
+            "date_note": "Fecha oficial; hora no informada en este calendario."
+          },
+          {
+            "id": "925d404c3991b8f9bfbf",
+            "title": "Informe de Política Monetaria del BCCh (IPoM)",
+            "source": "Banco Central de Chile",
+            "url": "https://www.bcentral.cl/noticias-y-publicaciones/prensa/calendario-de-politica-monetaria-y-financiera",
+            "event_date": "2026-12-16",
+            "time_known": false,
+            "category": "Proyecciones",
+            "country": "Chile",
+            "date_note": "Fecha oficial; hora no informada en este calendario."
+          },
+          {
+            "id": "0955aae168e6b9d16549",
+            "title": "Minutas de política monetaria del BCCh",
+            "source": "Banco Central de Chile",
+            "url": "https://www.bcentral.cl/noticias-y-publicaciones/prensa/calendario-de-politica-monetaria-y-financiera",
+            "event_date": "2026-12-23",
+            "time_known": false,
+            "category": "Minutas",
+            "country": "Chile",
+            "date_note": "Fecha oficial; hora no informada en este calendario."
+          }
+        ]
+      }
+    }
+  }
+}
