@@ -1,5 +1,5 @@
+"""Monitor de mercados, multifondos y contexto macroeconómico."""
 from datetime import datetime
-import logging
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -9,615 +9,345 @@ import streamlit as st
 import yfinance as yf
 
 import sp_data
+from reporting import build_html_report, csv_bytes
 
-try:
-    from tvDatafeed import Interval, TvDatafeed
-
-    logging.getLogger("tvDatafeed").setLevel(logging.ERROR)
-    TV_AVAILABLE = True
-except ImportError:
-    TV_AVAILABLE = False
-
-st.set_page_config(
-    page_title="Monitor Macro & Multifondos | Chile & Global",
-    page_icon="📊",
-    layout="wide",
-)
-
+st.set_page_config(page_title="Monitor Mercados | Chile & Global", page_icon="📊", layout="wide")
 TZ_CL = ZoneInfo("America/Santiago")
 FONDOS = sp_data.FONDOS
-COLORES_FONDOS = {
-    "A": "#ef4444",
-    "B": "#f97316",
-    "C": "#eab308",
-    "D": "#22c55e",
-    "E": "#38bdf8",
-}
-
-
-# --- CARGA UNIFICADA Y GRÁFICO INTRADÍA USD/CLP ---
-@st.cache_data(ttl=300, show_spinner=False)
-def load_all_data(refrescar: bool = False) -> dict:
-    return sp_data.cargar_datos_multifondos(refrescar=refrescar)
+COLORES_FONDOS = {"A": "#ef4444", "B": "#f97316", "C": "#eab308", "D": "#22c55e", "E": "#38bdf8"}
+TABS = ["Monitor de mercados", "Multifondos: diario", "Multifondos: mensual", "Multifondos: anual", "Noticias y expectativas", "Comparar AFP"]
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def fetch_usdclp_intraday(interval: str = "5m", only_last_day: bool = True) -> pd.DataFrame:
-    """Descarga velas intradía de USD/CLP desde la misma fuente maestra (TradingView FX_IDC:USDCLP, respaldo Yahoo)."""
-    df = pd.DataFrame()
-    if TV_AVAILABLE:
-        tv_iv = {
-            "1m": Interval.in_1_minute,
-            "5m": Interval.in_5_minute,
-            "15m": Interval.in_15_minute,
-        }.get(interval, Interval.in_5_minute)
-        try:
-            tv = TvDatafeed()
-            raw = tv.get_hist(symbol="USDCLP", exchange="FX_IDC", interval=tv_iv, n_bars=500)
-            if raw is not None and not raw.empty:
-                df = raw[["close"]].rename(columns={"close": "Close"}).dropna()
-                local_tz = datetime.now().astimezone().tzinfo
-                if df.index.tz is None:
-                    df.index = df.index.tz_localize(local_tz)
-                df.index = df.index.tz_convert(TZ_CL)
-        except Exception:
-            df = pd.DataFrame()
+def load_all_data(_refrescar: bool = False) -> dict:
+    # El argumento de refresco no cambia la clave: un clic descarga una vez.
+    return sp_data.cargar_datos_multifondos(refrescar=_refrescar)
 
-    if df.empty:
-        try:
-            raw_y = yf.Ticker("CLP=X").history(period="5d", interval=interval)
-            if raw_y is not None and not raw_y.empty:
-                df = raw_y[["Close"]].dropna()
-                if df.index.tz is None:
-                    df.index = df.index.tz_localize("UTC")
-                df.index = df.index.tz_convert(TZ_CL)
-        except Exception:
+
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_usdclp_intraday(interval="5m", only_last_day=True):
+    try:
+        raw = yf.Ticker("CLP=X").history(period="5d", interval=interval)
+        if raw is None or raw.empty:
             return pd.DataFrame()
+        frame = raw[["Close"]].dropna().copy()
+        # Yahoo normalmente entrega una zona; si no lo hace, no inventamos una.
+        if frame.index.tz is None:
+            return pd.DataFrame()
+        frame.index = frame.index.tz_convert(TZ_CL)
+        frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+        if only_last_day and not frame.empty:
+            frame = frame.loc[frame.index.date == frame.index[-1].date()]
+        return frame
+    except Exception:
+        return pd.DataFrame()
 
-    if df.empty:
-        return df
 
-    df = df[~df.index.duplicated(keep="last")].sort_index()
-    dates = sorted(set(df.index.date))
-    if only_last_day and len(dates) >= 1:
-        sub = df.loc[df.index.date == dates[-1]].copy()
-        df = sub if (len(sub) >= 3 or len(dates) == 1) else df.loc[df.index.date >= dates[-2]].copy()
-    return df
-
-
-# --- ESTILOS DE COLORES Y COMPONENTES ---
-def _color_signed(val):
-    if isinstance(val, (int, float, np.floating)) and not np.isnan(val):
-        if val > 0:
-            return "color: #2ecc71; font-weight: 600;"
-        if val < 0:
-            return "color: #ff6b6b; font-weight: 600;"
+def color_signed(value):
+    if isinstance(value, (int, float, np.floating)) and np.isfinite(value):
+        return "color: #15803d; font-weight:600" if value > 0 else ("color:#dc2626; font-weight:600" if value < 0 else "")
     return ""
 
 
-def _color_rate_pb(val):
-    if isinstance(val, (int, float, np.floating)) and not np.isnan(val):
-        if val > 0:
-            return "color: #fb923c; font-weight: 600;"
-        if val < 0:
-            return "color: #38bdf8; font-weight: 600;"
-    return ""
+def pct(value):
+    return f"{value:+.2f}%" if value is not None and pd.notna(value) and np.isfinite(value) else "N/D"
 
 
-def _color_var_str(val):
-    s = str(val).strip()
-    if s.startswith("+") and s not in ("+0.00%", "+0 pb", "+0.0 pb"):
-        return "color: #fb923c; font-weight: 600;" if s.endswith("pb") else "color: #2ecc71; font-weight: 600;"
-    if s.startswith("-") and s not in ("-0.00%", "-0 pb", "-0.0 pb"):
-        return "color: #38bdf8; font-weight: 600;" if s.endswith("pb") else "color: #ff6b6b; font-weight: 600;"
-    return ""
+def stamp(value):
+    if value is None:
+        return "N/D"
+    try:
+        parsed = pd.Timestamp(value)
+        if parsed.tzinfo:
+            parsed = parsed.tz_convert(TZ_CL)
+            return parsed.strftime("%d-%m-%Y %H:%M %Z")
+        return parsed.strftime("%d-%m-%Y")
+    except (TypeError, ValueError):
+        return str(value)
 
 
-def make_usdclp_chart(df: pd.DataFrame, interval: str, height: int = 385) -> go.Figure:
-    fig = go.Figure()
-    if df is not None and not df.empty:
-        freq = {"1m": "1min", "5m": "5min", "15m": "15min"}.get(interval, "5min")
-        s = df["Close"].resample(freq).last().dropna()
-        multi_dia = len(set(s.index.date)) > 1
-        x_lbl = s.index.strftime("%d-%b %H:%M" if multi_dia else "%H:%M").tolist()
-        fig.add_trace(
-            go.Scatter(
-                x=x_lbl,
-                y=s.values,
-                mode="lines+markers" if len(s) <= 10 else "lines",
-                name="USD/CLP",
-                line=dict(color="#38bdf8", width=2.4),
-                hovertemplate="%{x}<br><b>$%{y:,.2f}</b><extra></extra>",
-            )
-        )
-        fig.update_xaxes(type="category", categoryorder="array", categoryarray=x_lbl, nticks=7, tickangle=0)
-
-    fig.update_layout(
-        title=dict(text="Evolución Intradía USD/CLP", x=0.01, xanchor="left", font=dict(size=15)),
-        yaxis_title="Pesos por US$",
-        template="plotly_dark",
-        height=height,
-        margin=dict(l=55, r=20, t=45, b=35),
-        showlegend=False,
-        hovermode="x unified",
-    )
-    return fig
+def display_table(frame, pct_columns=(), pb_columns=(), height="auto"):
+    if frame is None or frame.empty:
+        st.info("Sin datos disponibles para esta selección.")
+        return
+    frame = frame.drop(columns=[c for c in frame if str(c).startswith("_")])
+    formats = {c: "{:+.2f}%" for c in pct_columns if c in frame}
+    formats.update({c: "{:+.1f} pb" for c in pb_columns if c in frame})
+    if "Último" in frame:
+        formats["Último"] = "{:,.2f}"
+    styled = frame.style.format(formats, na_rep="N/D")
+    colored = [c for c in pct_columns if c in frame]
+    if colored:
+        styled = styled.map(color_signed, subset=colored)
+    st.dataframe(styled, hide_index=True, width="stretch", height=height)
 
 
-def render_determinantes_tablas(det_bolsas: pd.DataFrame, det_rf: pd.DataFrame, col_var_label: str):
-    """Muestra lado a lado las dos tablas de determinantes: Bolsas/Divisas y Renta Fija."""
-    c_b, c_rf = st.columns(2)
-
-    def _mostrar(df_in: pd.DataFrame, height: int):
-        if df_in is None or df_in.empty:
-            st.info("Sin datos disponibles para este período.")
-            return
-        d = df_in.drop(columns=[c for c in df_in.columns if c.startswith("_")]).rename(
-            columns={"Var. Corte VC": col_var_label}
-        )
-        cols_color = [c for c in d.columns if c.startswith(("Var.", "Δ"))]
-        st.dataframe(
-            d.style.map(_color_var_str, subset=cols_color),
-            width="stretch",
-            hide_index=True,
-            height=height,
-        )
-
-    with c_b:
-        st.markdown("**🌎 Principales Bolsas, Tipo de Cambio y Materias Primas**")
-        _mostrar(det_bolsas, height=455)
-    with c_rf:
-        st.markdown("**🏦 Renta Fija: Tasas Locales, EE. UU. y Deuda Internacional**")
-        _mostrar(det_rf, height=455)
+def quality_panel(bundle, cutoff):
+    quality = sp_data.construir_calidad_datos(bundle, cutoff)
+    errors = bundle.get("source_errors", [])
+    if errors:
+        st.warning(f"{len(errors)} series o fuentes no pudieron actualizarse en la última carga. Las observaciones disponibles conservan su fecha; consulta el detalle de calidad.")
+    with st.expander("Calidad, fuentes y fecha de cada dato"):
+        st.caption(f"Consulta de datos: {stamp(bundle.get('fetched_at'))} · Corte del análisis: {cutoff:%d-%m-%Y}. Una consulta reciente no significa que todas las observaciones sean recientes.")
+        st.dataframe(quality, hide_index=True, width="stretch")
+        if errors:
+            st.dataframe(pd.DataFrame(errors).rename(columns={"source": "Fuente", "series": "Serie", "error": "Detalle"}), hide_index=True, width="stretch")
+        st.caption("N/D: dato o base de comparación insuficiente. Proxy: aproximación identificada, que puede comportarse de manera distinta del índice oficial. El corte filtra las observaciones disponibles hoy; no reconstruye versiones históricas de datos revisados.")
+    return quality
 
 
-def generar_reporte_html(tablas_mkt: dict, mf_bundle: dict) -> bytes:
-    """Genera un archivo HTML interactivo autocontenido (con las 4 pestañas consistentes Día / MTD / YTD)."""
-    ahora = datetime.now(TZ_CL).strftime("%d-%m-%Y %H:%M")
-
-    def _df_html(df: pd.DataFrame, fmt_map: dict | None = None) -> str:
-        if df is None or df.empty:
-            return "<p>Sin datos disponibles.</p>"
-        d = df.drop(columns=[c for c in df.columns if str(c).startswith("_")], errors="ignore").copy()
-        if fmt_map:
-            for col, fn in fmt_map.items():
-                if col in d.columns:
-                    d[col] = d[col].map(fn)
-        return d.to_html(index=False, border=0, classes="tbl")
-
-    fmt_pct = {
-        "Último": lambda x: f"{x:,.2f}",
-        "Δ Día": lambda x: f"{x:+.2f}%",
-        "Δ MTD": lambda x: f"{x:+.2f}%",
-        "Δ YTD": lambda x: f"{x:+.2f}%",
-    }
-    html_fx = _df_html(tablas_mkt["tabla_fx"], fmt_pct)
-
-    fmt_pb = {c: (lambda x: f"{x:+.0f} pb" if pd.notna(x) else "—") for c in ("Δ Día (pb)", "Δ MTD (pb)", "Δ YTD (pb)")}
-    html_tasas = _df_html(tablas_mkt["tabla_tasas"], fmt_pb)
-
-    tm = tablas_mkt["tabla_tasas_mensual"]
-    fmt_tm = {c: (lambda x: f"{x:.2f}%" if pd.notna(x) else "—") for c in tm.columns if c != "Mes"}
-    html_tasas_m = _df_html(tm, fmt_tm)
-    html_bm = _df_html(tablas_mkt["tabla_benchmarks"], fmt_pct)
-
-    dias = mf_bundle["dias_habiles"]
-    fmt_f = {f"Fondo {f}": (lambda x: f"{x:+.2f}%" if pd.notna(x) else "—") for f in FONDOS}
-
-    res_d = sp_data.resumen_dia(dias[-1], mf_bundle) if len(dias) >= 2 else None
-    ult20 = mf_bundle["ret_uf_diario"].tail(20).iloc[::-1].copy()
-    ult20.index = ult20.index.strftime("%d-%m-%Y")
-    ult20 = ult20.rename(columns={f: f"Fondo {f}" for f in FONDOS}).reset_index().rename(columns={"fecha": "Fecha", "index": "Fecha"})
-    html_d = _df_html(ult20, fmt_f)
-    html_d_det = (_df_html(res_d["det_bolsas"]) + _df_html(res_d["det_rf"])) if res_d else ""
-
-    per_ult = dias[-1].strftime("%Y%m") if len(dias) else ""
-    res_m = sp_data.resumen_mes(per_ult, mf_bundle) if per_ult else None
-    html_m = _df_html(res_m["tabla_12m"].iloc[::-1], fmt_f) if res_m else ""
-    html_m_det = (_df_html(res_m["det_bolsas"]) + _df_html(res_m["det_rf"])) if res_m else ""
-
-    res_a = sp_data.resumen_anual("YTD", mf_bundle)
-    html_a = _df_html(res_a["tabla_meses"], fmt_f) if res_a else ""
-    html_a_det = (_df_html(res_a["det_bolsas"]) + _df_html(res_a["det_rf"])) if res_a else ""
-
-    txt_d = res_d["texto"].replace("**", "") if res_d else ""
-    txt_m = res_m["texto"].replace("**", "") if res_m else ""
-    txt_a = res_a["texto"].replace("**", "") if res_a else ""
-
-    doc = f"""<!DOCTYPE html>
-<html lang="es"><head><meta charset="utf-8">
-<title>Monitor Macro y Multifondos ({ahora})</title>
-<style>
-  body {{ font-family: Segoe UI, Arial, sans-serif; background:#0e1117; color:#f0f6fc; margin:24px; }}
-  h1 {{ margin-bottom:4px; font-size:22px; }}
-  .sub {{ color:#94a3b8; font-size:13px; margin-bottom:18px; }}
-  .tabs button {{ background:#161b22; color:#cbd5e1; border:1px solid #30363d; padding:9px 16px; cursor:pointer; border-radius:6px 6px 0 0; margin-right:4px; font-weight:600; }}
-  .tabs button.active {{ background:#1f6feb; color:#fff; border-color:#1f6feb; }}
-  .pane {{ display:none; border:1px solid #30363d; padding:18px; border-radius:0 8px 8px 8px; background:#131720; }}
-  .pane.active {{ display:block; }}
-  .note {{ background:#1e293b; border-left:4px solid #38bdf8; padding:10px 14px; border-radius:4px; margin:10px 0 16px 0; font-size:14px; }}
-  table.tbl {{ width:100%; border-collapse:collapse; margin:10px 0 22px 0; font-size:13px; }}
-  table.tbl th {{ background:#1e293b; color:#e2e8f0; text-align:left; padding:8px 10px; border-bottom:1px solid #334155; }}
-  table.tbl td {{ padding:7px 10px; border-bottom:1px solid #1e293b; }}
-  h3 {{ color:#38bdf8; margin-top:18px; margin-bottom:6px; font-size:16px; }}
-</style></head><body>
-<h1>📊 Monitor Macro & Multifondos</h1>
-<div class="sub">Corte generado el {ahora} (hora Chile) · Variaciones consistentes: Día, MTD (mes a la fecha) y YTD (año a la fecha)</div>
-<div class="tabs">
-  <button class="active" onclick="openTab(event,'t1')">⚡ Monitor de Mercados</button>
-  <button onclick="openTab(event,'t2')">📅 Multifondos: Diario</button>
-  <button onclick="openTab(event,'t3')">📆 Multifondos: Mensual (MTD)</button>
-  <button onclick="openTab(event,'t4')">📈 Multifondos: Anual (YTD)</button>
-</div>
-<div id="t1" class="pane active">
-  <h3>💵 Divisas, Materias Primas y Monedas Comparables</h3>{html_fx}
-  <h3>🏦 Tasas de Interés: Chile y EE. UU.</h3>{html_tasas}
-  <h3>📅 Evolución Mensual de Tasas</h3>{html_tasas_m}
-  <h3>🌎 Principales Bolsas y Renta Fija Internacional</h3>{html_bm}
-</div>
-<div id="t2" class="pane"><div class="note">{txt_d}</div><h3>Determinantes del Día</h3>{html_d_det}<h3>Últimos 20 Días Hábiles (Real UF %)</h3>{html_d}</div>
-<div id="t3" class="pane"><div class="note">{txt_m}</div><h3>Determinantes MTD</h3>{html_m_det}<h3>Historial Mensual (Real UF %)</h3>{html_m}</div>
-<div id="t4" class="pane"><div class="note">{txt_a}</div><h3>Determinantes YTD</h3>{html_a_det}<h3>Desglose Mensual del Año (Real UF %)</h3>{html_a}</div>
-<script>
-function openTab(ev, id){{
-  document.querySelectorAll('.pane').forEach(p=>p.classList.remove('active'));
-  document.querySelectorAll('.tabs button').forEach(b=>b.classList.remove('active'));
-  document.getElementById(id).classList.add('active');
-  ev.currentTarget.classList.add('active');
-}}
-</script></body></html>"""
-    return doc.encode("utf-8")
+def export_view(name, sections, metadata):
+    with st.popover("Exportar esta vista"):
+        st.caption("El archivo conserva este período, las fechas de los datos y las fuentes incluidas en pantalla.")
+        st.download_button("Descargar informe HTML", build_html_report("Monitor Mercados · " + name, sections, metadata),
+                           file_name=f"monitor_{name.lower().replace(' ', '_')}_{metadata.get('Corte', 'actual')}.html",
+                           mime="text/html", key=f"export_{name}", on_click="ignore", width="stretch")
 
 
-# ==============================================================================
-# ENCABEZADO
-# ==============================================================================
-mf_bundle_global = load_all_data(refrescar=False)
-tablas_mkt_global = sp_data.construir_tablas_mercado(mf_bundle_global)
+def metadata(bundle, cutoff, **extra):
+    return {"Corte": str(cutoff), "Consulta de datos": stamp(bundle.get("fetched_at")),
+            "Zona horaria": "America/Santiago", **extra}
 
-col_t, col_sh, col_b = st.columns([3.7, 1.35, 1.05])
-with col_t:
-    st.title("📊 Monitor Macro & Multifondos")
-    st.caption(
-        f"Hora actual (Chile): {datetime.now(TZ_CL).strftime('%d-%m-%Y %H:%M:%S')} · "
-        "Criterios homogéneos en toda la app: Δ Día (vs. cierre hábil previo), Δ MTD (mes a la fecha) y Δ YTD (año a la fecha)"
-    )
-with col_sh:
-    st.write("")
-    with st.popover("📤 Exportar / Compartir", width="stretch"):
-        st.markdown("**Descargar corte interactivo completo para enviar por correo:**")
-        html_bytes = generar_reporte_html(tablas_mkt_global, mf_bundle_global)
-        st.download_button(
-            "📥 Descargar Reporte .HTML (4 pestañas)",
-            data=html_bytes,
-            file_name=f"Monitor_Mercados_SP_{datetime.now(TZ_CL).strftime('%Y%m%d_%H%M')}.html",
-            mime="text/html",
-            type="primary",
-            width="stretch",
-        )
-        st.caption("Adjunta ese archivo `.html` en Outlook: abre con doble clic en cualquier navegador.")
-with col_b:
-    st.write("")
-    if st.button("🔄 UPDATE", type="primary", width="stretch"):
-        st.cache_data.clear()
-        load_all_data(refrescar=True)
-        st.rerun()
 
-tab_mkt, tab_dia, tab_mes, tab_anual = st.tabs(
-    [
-        "⚡ Monitor de Mercados",
-        "📅 Multifondos: Diario",
-        "📆 Multifondos: Mensual (MTD)",
-        "📈 Multifondos: Anual (YTD)",
-    ]
-)
+def get_bundle(cutoff):
+    with st.spinner("Cargando valores cuota y referencias de mercado..."):
+        raw = load_all_data(st.session_state.pop("refresh_market", False))
+    return sp_data.cortar_bundle(raw, cutoff)
 
-# ==============================================================================
-# TAB 1: MONITOR DE MERCADOS (100% CONSISTENTE: DÍA, MTD Y YTD)
-# ==============================================================================
-with tab_mkt:
-    c1, c2, c3 = st.columns([1.2, 1.4, 2.4])
-    interval = c1.selectbox("Intervalo gráfico USD/CLP", ["1m", "5m", "15m"], index=1)
-    view_mode = c2.selectbox("Ventana gráfico USD/CLP", ["Última sesión", "Últimos 5 días"], index=0)
-    with c3:
-        st.write("")
-        auto_refresh = st.toggle("⏱️ Auto-actualizar cada 5 min durante el día", value=True)
-    only_last_day = view_mode == "Última sesión"
 
-    @st.fragment(run_every="5m" if auto_refresh else None)
-    def _panel_mercados_vivo():
-        with st.spinner("Actualizando mercados y tasas..."):
-            mf_live = load_all_data(refrescar=False)
-            tb_live = sp_data.construir_tablas_mercado(mf_live)
-            df_clp_intra = fetch_usdclp_intraday(interval, only_last_day)
-
-        st.caption(
-            f"🟢 Última actualización: **{datetime.now(TZ_CL).strftime('%H:%M:%S')}** (Chile) · "
-            "Todas las tarjetas superiores y tablas comparten exactamente la misma base de cierre diario, MTD y YTD."
-        )
-
-        # 1. Tarjetas superiores rápidas (100% idénticas a las filas de las tablas inferiores)
-        if tb_live.get("obsoletas"):
-            st.warning(
-                "⚠️ Algunas series no se pudieron actualizar hoy (fuente no disponible desde esta red): "
-                + "; ".join(tb_live["obsoletas"])
-            )
-        k_cols = st.columns(7)
-        for col, item in zip(k_cols, tb_live["kpis"]):
-            m = item["m"]
-            if m:
-                col.metric(
-                    item["label"],
-                    item["fmt"].format(m["ultimo"]),
-                    f"{m['d_dia']:+.2f}%",
-                    delta_color="inverse" if item["invert"] else "normal",
-                )
+def market_body(cutoff, intraday, interval, only_last_day):
+    bundle = get_bundle(cutoff)
+    tables = sp_data.construir_tablas_mercado(bundle, cutoff)
+    st.caption(f"Corte: {cutoff:%d-%m-%Y} · Consulta: {stamp(bundle.get('fetched_at'))}. Los cierres y las variaciones diarios comparten la misma serie en tarjetas y tablas.")
+    columns = st.columns(7)
+    for col, item in zip(columns, tables.get("kpis", [])):
+        values = item.get("m", {})
+        with col:
+            if values:
+                st.metric(item["label"], item["fmt"].format(values["ultimo"]),
+                          pct(values.get("d_dia")) if pd.notna(values.get("d_dia")) else None,
+                          delta_color="inverse" if item.get("invert") else "normal")
+                st.caption(stamp(values.get("fecha")) + " · " + str(item.get("status", "")))
             else:
-                col.metric(item["label"], "N/D")
+                st.metric(item["label"], "N/D")
+    quality = quality_panel(bundle, cutoff)
+    pct_cols = ["Δ Día", "Δ MTD", "Δ YTD"]
+    st.subheader("Divisas y materias primas")
+    display_table(tables["tabla_fx"], pct_columns=pct_cols)
+    if intraday:
+        if cutoff == datetime.now(TZ_CL).date():
+            prices = fetch_usdclp_intraday(interval, only_last_day)
+            if prices.empty:
+                st.info("El proveedor no entregó cotizaciones intradía válidas. Las tablas de cierre siguen disponibles.")
+            else:
+                fig = go.Figure(go.Scatter(x=prices.index, y=prices["Close"], name="USD/CLP", mode="lines"))
+                fig.update_layout(title="USD/CLP intradía", yaxis_title="CLP por USD", height=330, hovermode="x unified")
+                st.plotly_chart(fig, width="stretch")
+                st.caption(f"Fuente: Yahoo Finance, CLP=X · Última vela: {stamp(prices.index[-1])}. Las variaciones de las tablas usan cierres diarios y no esta vela.")
+        else:
+            st.info("El gráfico intradía está disponible para el corte de hoy. Para fechas pasadas se muestran los cierres de las tablas.")
+    st.subheader("Tasas de interés")
+    st.caption("100 puntos base (pb) = 1 punto porcentual. MTD compara con el cierre del mes anterior; YTD, con el cierre de diciembre anterior. Sin una base válida, se muestra N/D.")
+    display_table(tables["tabla_tasas"], pb_columns=["Δ Día (pb)", "Δ MTD (pb)", "Δ YTD (pb)"])
+    with st.expander("Evolución mensual de las tasas"):
+        display_table(tables["tabla_tasas_mensual"])
+        st.caption("Niveles de tasas en %. Cada mes usa la última observación disponible; el período del corte puede estar incompleto.")
+    st.subheader("Bolsas, renta fija internacional y volatilidad")
+    display_table(tables["tabla_benchmarks"], pct_columns=pct_cols)
+    sections = [{"title": title, "table": tables[key].rename(columns={"Δ Día": "Δ Día (%)", "Δ MTD": "Δ MTD (%)", "Δ YTD": "Δ YTD (%)"}),
+                 "text": "Los niveles de tasas por mes se expresan en %. Las variaciones de tasas se expresan en puntos base; las variaciones de precios, en %."} for title, key in [
+        ("Divisas y materias primas", "tabla_fx"), ("Tasas de interés", "tabla_tasas"),
+        ("Tasas por mes", "tabla_tasas_mensual"), ("Referencias globales", "tabla_benchmarks")]]
+    sections.append({"title": "Calidad y fuentes", "table": quality})
+    export_view("Mercados", sections, metadata(bundle, cutoff))
 
-        st.divider()
 
-        # 2. Divisas y Materias Primas (Tabla Día / MTD / YTD + Gráfico USD/CLP)
-        st.subheader("💵 Tipo de Cambio, Materias Primas y Monedas Comparables")
-        col_fx_tbl, col_fx_ch = st.columns([1.6, 1.2])
-        with col_fx_tbl:
-            df_fx = tb_live["tabla_fx"]
-            if not df_fx.empty:
-                cols_v = ["Δ Día", "Δ MTD", "Δ YTD"]
-                st.dataframe(
-                    df_fx.style.format({"Último": "{:,.2f}", **{c: "{:+.2f}%" for c in cols_v}}).map(
-                        _color_signed, subset=cols_v
-                    ),
-                    width="stretch",
-                    hide_index=True,
-                    height=385,
-                )
-        with col_fx_ch:
-            st.plotly_chart(
-                make_usdclp_chart(df_clp_intra, interval, height=385),
-                width="stretch",
-                theme=None,
-            )
+def render_market(cutoff):
+    controls = st.columns([1.5, 1, 1.2, 1.4])
+    intraday = controls[0].toggle("Mostrar USD/CLP intradía", value=False)
+    interval = controls[1].selectbox("Intervalo", ["1m", "5m", "15m"], index=1, disabled=not intraday)
+    window = controls[2].selectbox("Ventana", ["Última sesión", "Últimos 5 días"], disabled=not intraday)
+    auto = controls[3].toggle("Actualizar cada 5 minutos", value=False, disabled=cutoff < datetime.now(TZ_CL).date())
 
-        st.divider()
+    @st.fragment(run_every="5m" if auto and cutoff == datetime.now(TZ_CL).date() else None)
+    def panel():
+        market_body(cutoff, intraday, interval, window == "Última sesión")
 
-        # 3. Tasas de Interés Chile y EE.UU. (Día / MTD / YTD en pb + Cierre Mensual)
-        st.subheader("🏦 Tasas de Interés: Chile y EE. UU.")
-        st.caption(
-            "💡 **Guía rápida:** `100 pb` (puntos base) = `1,00%`. "
-            "`Δ MTD` mide el cambio frente al cierre del mes anterior y `Δ YTD` frente al cierre de diciembre del año anterior."
-        )
+    panel()
 
-        df_tasas = tb_live["tabla_tasas"]
-        if not df_tasas.empty:
-            cols_pb = ["Δ Día (pb)", "Δ MTD (pb)", "Δ YTD (pb)"]
-            st.dataframe(
-                df_tasas.style.format({c: lambda x: f"{x:+.0f} pb" if pd.notna(x) else "—" for c in cols_pb}).map(
-                    _color_rate_pb, subset=cols_pb
-                ),
-                width="stretch",
-                hide_index=True,
-                height=490,
-            )
 
-        st.markdown("**📅 Evolución Mensual de Tasas — Cierre de Cada Mes (Últimos Meses, `%`)**")
-        tm_df = tb_live["tabla_tasas_mensual"]
-        if not tm_df.empty:
-            cols_num_m = [c for c in tm_df.columns if c != "Mes"]
-            st.dataframe(
-                tm_df.style.format({c: lambda x: f"{x:.2f}%" if pd.notna(x) else "—" for c in cols_num_m}),
-                width="stretch",
-                hide_index=True,
-                height=390,
-            )
+def render_fund_results(result, label):
+    for col, fund in zip(st.columns(5), FONDOS):
+        real = result.get("r_uf", {}).get(fund)
+        nominal = result.get("r_nom", {}).get(fund)
+        col.metric(f"Fondo {fund} · {label}", pct(real), f"Nominal: {pct(nominal)}", delta_color="off")
+    st.info(result["texto"])
+    st.subheader("Lectura de cada fondo")
+    for reading in result.get("lectura_fondos", []):
+        with st.expander(f"Fondo {reading['fondo']} · {reading['resultado']}"):
+            st.write(reading["lectura"])
+    st.caption("Las referencias de mercado ayudan a contextualizar. Para atribuir aportes exactos a la rentabilidad se requieren las posiciones, duración y coberturas de cada AFP.")
+    with st.expander("Metodología del agregado de multifondos"):
+        st.write(result.get("metodologia", getattr(sp_data, "METODOLOGIA_AGREGADO", "")))
 
-        st.divider()
 
-        # 4. Bolsas Mundiales, Renta Fija Internacional y Volatilidad (Día / MTD / YTD)
-        st.subheader("🌎 Principales Bolsas, Renta Fija Internacional y Volatilidad")
-        df_bm = tb_live["tabla_benchmarks"]
-        if not df_bm.empty:
-            cols_bm = ["Δ Día", "Δ MTD", "Δ YTD"]
-            st.dataframe(
-                df_bm.style.format({"Último": "{:,.2f}", **{c: "{:+.2f}%" for c in cols_bm}}).map(
-                    _color_signed, subset=cols_bm
-                ),
-                width="stretch",
-                hide_index=True,
-                height=560,
-            )
+def render_drivers(result, first, last):
+    st.subheader(f"Referencias del período: {first:%d-%m-%Y} a {last:%d-%m-%Y}")
+    st.caption("Las tablas muestran los cierres utilizados para comparar. Los rezagos y el alcance del cálculo se detallan en la metodología; no equivalen a contribuciones observadas de la cartera.")
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Bolsas, divisas y materias primas**")
+        display_table(result.get("det_bolsas"))
+    with right:
+        st.markdown("**Renta fija**")
+        display_table(result.get("det_rf"))
 
-    _panel_mercados_vivo()
 
-mf_bundle = mf_bundle_global
+def fund_sections(result, history, quality):
+    funds = pd.DataFrame([{"Fondo": f, "Real UF (%)": result.get("r_uf", {}).get(f),
+                           "Nominal (%)": result.get("r_nom", {}).get(f)} for f in FONDOS])
+    readings = pd.DataFrame([{"Fondo": r["fondo"], "Resultado": r["resultado"], "Lectura": r["lectura"]}
+                             for r in result.get("lectura_fondos", [])])
+    return [{"title": "Rentabilidades del período", "text": result["texto"], "table": funds},
+            {"title": "Lectura por fondo", "table": readings},
+            {"title": "Referencias de bolsas y divisas", "table": result.get("det_bolsas")},
+            {"title": "Referencias de renta fija", "table": result.get("det_rf")},
+            {"title": "Historial seleccionado", "table": history.rename(columns={f"Fondo {f}": f"Fondo {f} · real UF (%)" for f in FONDOS})},
+            {"title": "Calidad y fuentes", "table": quality},
+            {"title": "Metodología", "text": result.get("metodologia", "")}]
 
-# ==============================================================================
-# TAB 2: MULTIFONDOS — DIARIO (CON DETERMINANTES DE LA JORNADA)
-# ==============================================================================
-with tab_dia:
-    dias_hab = mf_bundle["dias_habiles"]
-    if len(dias_hab) < 2:
-        st.warning("No se pudieron obtener los Valores Cuota públicos desde la SP.")
+
+def render_funds(cutoff, mode):
+    bundle = get_bundle(cutoff)
+    days = pd.DatetimeIndex(bundle.get("dias_habiles", []))
+    if len(days) < 2:
+        st.warning("No hay suficientes valores cuota publicados para este corte.")
+        quality_panel(bundle, cutoff)
+        return
+    if mode == "diario":
+        selected = st.selectbox("Día publicado por la Superintendencia de Pensiones", list(days[1:])[::-1], format_func=lambda d: d.strftime("%d-%m-%Y"), key="fund_day")
+        result = sp_data.resumen_dia(selected, sp_data.cortar_bundle(bundle, selected))
+        history = bundle["ret_uf_diario"].loc[:selected].tail(20).iloc[::-1].copy()
+        history.index = history.index.strftime("%d-%m-%Y")
+        history = history.rename(columns={f: f"Fondo {f}" for f in FONDOS}).reset_index().rename(columns={"fecha": "Fecha", "index": "Fecha"})
+        label = "Día real UF"
+        title = "Últimos 20 días publicados hasta la fecha seleccionada"
+    elif mode == "mensual":
+        months = sorted(set(days.strftime("%Y%m")), reverse=True)
+        selected = st.selectbox("Mes del análisis", months, format_func=sp_data.nombre_mes, key="fund_month")
+        result = sp_data.resumen_mes(selected, bundle, cutoff)
+        history = result["tabla_12m"].iloc[::-1] if result else pd.DataFrame()
+        label = "MTD real UF" if result and result["es_mtd"] else "Mes real UF"
+        title = "Historial mensual hasta el mes seleccionado"
     else:
-        fecha_sel = st.selectbox(
-            "Seleccionar día hábil publicado por la SP",
-            options=list(dias_hab[1:])[::-1],
-            index=0,
-            format_func=lambda d: d.strftime("%d-%m-%Y"),
-        )
-        res_d = sp_data.resumen_dia(fecha_sel, mf_bundle)
-        if res_d:
-            mc = st.columns(5)
-            for i, f in enumerate(FONDOS):
-                mc[i].metric(
-                    f"Fondo {f} (Día Real UF)",
-                    f"{res_d['r_uf'].get(f, 0.0):+.2f}%",
-                    f"Nominal: {res_d['r_nom'].get(f, 0.0):+.2f}%",
-                )
-
-            st.info(res_d["texto"])
-
-            st.subheader(f"🔎 Determinantes de la Variación del Día ({res_d['f1']:%d-%m-%Y} vs. {res_d['f0']:%d-%m-%Y})")
-            st.caption(
-                "Nota: Según norma de valoración SP, los activos internacionales inciden en el Valor Cuota del día **T** "
-                "con su cierre **T−1**, mientras que el Dólar Observado, UF, IPSA y tasas locales inciden en **T**."
-            )
-            render_determinantes_tablas(res_d["det_bolsas"], res_d["det_rf"], f"Var. Jornada ({res_d['f1']:%d-%m})")
-
-            st.divider()
-            st.subheader("📋 Historial Día a Día — Últimos 20 Días Hábiles (Rentabilidad Real en UF, `%`)")
-            ult20 = mf_bundle["ret_uf_diario"].tail(20).iloc[::-1].copy()
-            ult20.index = ult20.index.strftime("%d-%m-%Y")
-            ult20 = ult20.rename(columns={f: f"Fondo {f}" for f in FONDOS}).reset_index().rename(
-                columns={"fecha": "Fecha", "index": "Fecha"}
-            )
-            cols_f = [f"Fondo {f}" for f in FONDOS]
-            st.dataframe(
-                ult20.style.format({c: "{:+.2f}%" for c in cols_f}).map(_color_signed, subset=cols_f),
-                width="stretch",
-                hide_index=True,
-                height=500,
-            )
+        years = [str(y) for y in sorted(set(days.year), reverse=True) if y != cutoff.year]
+        selected = st.selectbox("Año del análisis", ["YTD"] + years,
+                                format_func=lambda value: f"{cutoff.year} · año a la fecha" if value == "YTD" else value, key="fund_year")
+        result = sp_data.resumen_anual(selected, bundle, cutoff)
+        history = result["tabla_meses"] if result else pd.DataFrame()
+        label = "YTD real UF" if result and result["es_ytd"] else "Año real UF"
+        title = "Desglose mensual del año seleccionado"
+    if not result:
+        st.warning("Falta un cierre inicial comparable o cobertura suficiente para calcular este período. Selecciona otro período o consulta el estado de las fuentes.")
+        quality_panel(bundle, cutoff)
+        return
+    first = result.get("f0", result.get("f_inicio"))
+    last = result.get("f1", result.get("f_fin"))
+    st.caption(f"Cierres efectivos: {first:%d-%m-%Y} → {last:%d-%m-%Y} · Corte solicitado: {cutoff:%d-%m-%Y} · Consulta: {stamp(bundle.get('fetched_at'))}")
+    if result.get("estado_periodo") == "Parcial":
+        st.warning("La fuente no cubre el cierre de este período. Se muestra únicamente el tramo disponible.")
+    render_fund_results(result, label)
+    render_drivers(result, first, last)
+    if mode == "anual":
+        index = result["indice_uf_100"]
+        fig = go.Figure()
+        for fund in FONDOS:
+            if fund in index:
+                fig.add_trace(go.Scatter(x=index.index, y=index[fund], name=f"Fondo {fund}",
+                                        mode="lines", connectgaps=False, line=dict(color=COLORES_FONDOS[fund])))
+        fig.add_hline(y=100, line_dash="dot")
+        fig.update_layout(title=f"Rentabilidad real acumulada · base 100 al {first:%d-%m-%Y}",
+                          height=390, hovermode="x unified", yaxis_title="Índice en UF", legend_orientation="h")
+        st.plotly_chart(fig, width="stretch")
+        st.caption("Los faltantes interrumpen el acumulado. El nivel final y las tarjetas utilizan la misma composición de rentabilidades.")
+    st.subheader(title)
+    display_table(history, pct_columns=[f"Fondo {f}" for f in FONDOS])
+    quality = quality_panel(bundle, last.date())
+    export_view("Multifondos " + mode, fund_sections(result, history, quality),
+                metadata(bundle, cutoff, Período=str(selected), Inicio=str(first.date()), Fin=str(last.date())))
+    export_history = history.rename(columns={f"Fondo {f}": f"Fondo {f} · real UF (%)" for f in FONDOS})
+    st.download_button("Descargar tabla de rentabilidades (CSV)", csv_bytes(export_history), f"multifondos_{mode}_{last:%Y%m%d}.csv", "text/csv", on_click="ignore", key=f"csv_{mode}")
 
 
-# ==============================================================================
-# TAB 3: MULTIFONDOS — MENSUAL (MTD + DETERMINANTES BOLSAS Y RENTA FIJA)
-# ==============================================================================
-with tab_mes:
-    dias_hab = mf_bundle["dias_habiles"]
-    if len(dias_hab) < 5:
-        st.warning("Datos insuficientes para vista mensual.")
-    else:
-        meses_disp = [
-            p for p in sorted(set(dias_hab.strftime("%Y%m")), reverse=True) if sp_data._fechas_mes(p, dias_hab)[0] is not None
-        ]
-        per_sel = st.selectbox(
-            "Seleccionar período mensual (por defecto: MTD mes en curso)",
-            options=meses_disp,
-            index=0,
-            format_func=lambda p: f"MTD — {sp_data.nombre_mes(p)} (Mes a la fecha)"
-            if sp_data._fechas_mes(p, dias_hab)[2]
-            else f"{sp_data.nombre_mes(p)} (Mes cerrado)",
-        )
-        res_m = sp_data.resumen_mes(per_sel, mf_bundle)
-        if res_m:
-            etq_card = "MTD UF" if res_m["es_mtd"] else "Mes UF"
-            mc = st.columns(5)
-            for i, f in enumerate(FONDOS):
-                mc[i].metric(
-                    f"Fondo {f} ({etq_card})",
-                    f"{res_m['r_uf'].get(f, 0.0):+.2f}%",
-                    f"Nominal: {res_m['r_nom'].get(f, 0.0):+.2f}%",
-                )
-
-            st.info(res_m["texto"])
-
-            tit_m = (
-                f"🔎 Determinantes MTD ({res_m['f0']:%d-%m-%Y} → {res_m['f1']:%d-%m-%Y})"
-                if res_m["es_mtd"]
-                else f"🔎 Determinantes del Mes {sp_data.nombre_mes(per_sel)} ({res_m['f0']:%d-%m-%Y} → {res_m['f1']:%d-%m-%Y})"
-            )
-            st.subheader(tit_m)
-            if res_m["es_mtd"]:
-                st.caption(
-                    f"Muestra tanto la variación **MTD al corte del último Valor Cuota ({res_m['f1']:%d-%m})** como "
-                    "la variación **`Δ MTD Mercado Hoy`** (idéntica a la columna `Δ MTD` del Monitor de Mercados)."
-                )
-            lbl_col_m = f"Var. MTD (al {res_m['f1']:%d-%m})" if res_m["es_mtd"] else f"Var. {sp_data.nombre_mes(per_sel)}"
-            render_determinantes_tablas(res_m["det_bolsas"], res_m["det_rf"], lbl_col_m)
-
-            st.divider()
-            st.subheader("📋 Rentabilidad Mensual Real UF (%) — Historial Reciente")
-            tb12 = res_m["tabla_12m"].iloc[::-1].reset_index(drop=True)
-            cols_f = [f"Fondo {f}" for f in FONDOS]
-            st.dataframe(
-                tb12.style.format({c: "{:+.2f}%" for c in cols_f}).map(_color_signed, subset=cols_f),
-                width="stretch",
-                hide_index=True,
-                height=450,
-            )
+def render_afps(cutoff):
+    bundle = get_bundle(cutoff)
+    st.subheader("Comparar AFP en un mismo fondo y período")
+    fund = st.selectbox("Fondo", list(FONDOS), key="compare_fund")
+    days = pd.DatetimeIndex(bundle.get("dias_habiles", []))
+    if len(days) < 2:
+        st.warning("No hay suficientes fechas publicadas para realizar una comparación.")
+        quality_panel(bundle, cutoff)
+        return
+    recent = max(0, len(days) - 22)
+    first, last = st.select_slider("Cierres del período", options=list(days), value=(days[recent], days[-1]),
+                                  format_func=lambda d: d.strftime("%d-%m-%Y"), key="compare_range")
+    if first == last:
+        st.info("Selecciona dos cierres diferentes.")
+        return
+    frame = sp_data.comparar_afps(bundle, fund, first, last)
+    st.caption("Rentabilidad del valor cuota por AFP, nominal y ajustada por UF entre los mismos cierres. No incluye comisiones personales. Un cierre faltante queda como N/D.")
+    display_table(frame, pct_columns=["Nominal (%)", "Real UF (%)"])
+    available = frame.dropna(subset=["Real UF (%)"]) if not frame.empty else frame
+    if not available.empty:
+        fig = go.Figure(go.Bar(x=available["AFP"], y=available["Real UF (%)"], marker_color=COLORES_FONDOS[fund]))
+        fig.update_layout(title=f"Fondo {fund} · retorno real UF", yaxis_title="Rentabilidad (%)", height=350)
+        st.plotly_chart(fig, width="stretch")
+    quality = quality_panel(bundle, last.date())
+    sections = [{"title": f"Fondo {fund} por AFP", "table": frame,
+                 "text": "Mismos cierres para todas las AFP. El valor cuota no incorpora las comisiones personales del afiliado."},
+                {"title": "Calidad y fuentes", "table": quality}]
+    export_view("Comparación AFP", sections, metadata(bundle, cutoff, Fondo=fund, Inicio=str(first.date()), Fin=str(last.date())))
+    st.download_button("Descargar comparación (CSV)", csv_bytes(frame), f"comparacion_afp_{fund}_{last:%Y%m%d}.csv", "text/csv", key="csv_afp", on_click="ignore")
 
 
-# ==============================================================================
-# TAB 4: MULTIFONDOS — ANUAL (YTD + DETERMINANTES BOLSAS Y RENTA FIJA)
-# ==============================================================================
-with tab_anual:
-    modo_anual = st.selectbox(
-        "Seleccionar período anual (por defecto: YTD año a la fecha)",
-        options=["YTD", "2025"],
-        format_func=lambda m: {
-            "YTD": "YTD — Año en curso a la fecha (2026)",
-            "2025": "Año calendario 2025 (Cerrado)",
-        }[m],
-    )
-    res_a = sp_data.resumen_anual(modo_anual, mf_bundle)
-    if not res_a:
-        st.warning("Datos insuficientes para vista anual.")
-    else:
-        etq_a = "YTD UF" if res_a["es_ytd"] else "Anual UF"
-        ac = st.columns(5)
-        for i, f in enumerate(FONDOS):
-            ac[i].metric(
-                f"Fondo {f} ({etq_a})",
-                f"{res_a['r_uf'].get(f, 0.0):+.2f}%",
-                f"Nominal: {res_a['r_nom'].get(f, 0.0):+.2f}%",
-            )
+def refresh_all():
+    load_all_data.clear()
+    fetch_usdclp_intraday.clear()
+    import context_ui
+    context_ui.clear_context_cache()
+    st.session_state.update(refresh_market=True, refresh_news=True, refresh_expectations=True)
 
-        st.info(res_a["texto"])
 
-        tit_a = (
-            f"🔎 Determinantes YTD ({res_a['f_inicio']:%d-%m-%Y} → {res_a['f_fin']:%d-%m-%Y})"
-            if res_a["es_ytd"]
-            else f"🔎 Determinantes del Año ({res_a['f_inicio']:%d-%m-%Y} → {res_a['f_fin']:%d-%m-%Y})"
-        )
-        st.subheader(tit_a)
-        if res_a["es_ytd"]:
-            st.caption(
-                f"Muestra tanto la variación **YTD al corte del último Valor Cuota ({res_a['f_fin']:%d-%m})** como "
-                "la variación **`Δ YTD Mercado Hoy`** (idéntica a la columna `Δ YTD` del Monitor de Mercados)."
-            )
-        lbl_col_a = f"Var. YTD (al {res_a['f_fin']:%d-%m})" if res_a["es_ytd"] else "Var. Anual"
-        render_determinantes_tablas(res_a["det_bolsas"], res_a["det_rf"], lbl_col_a)
+st.title("Monitor Mercados")
+st.caption("Chile y mercados globales · Multifondos, noticias y expectativas con fechas y fuentes visibles")
+today = datetime.now(TZ_CL).date()
+with st.sidebar:
+    st.header("Corte del análisis")
+    cutoff = st.date_input("Mostrar datos hasta", value=today, max_value=today, key="analysis_cutoff")
+    st.caption("Las fechas corresponden a Chile. La agenda muestra próximos eventos desde hoy.")
+    st.button("Actualizar fuentes", on_click=refresh_all, type="primary", width="stretch")
+    st.caption("Cada sección se carga al abrirla. Una fuente que no responde se informa sin reemplazar datos por ceros.")
+    with st.expander("Fuentes principales"):
+        st.link_button("Superintendencia de Pensiones", "https://www.spensiones.cl/apps/rentabilidad/getRentabilidad.php")
+        st.link_button("Banco Central de Chile", "https://www.bcentral.cl/areas/encuestas-economicas")
+        st.link_button("Reserva Federal", "https://www.federalreserve.gov/newsevents.htm")
 
-        st.divider()
-        a_ch1, a_ch2 = st.columns([1.55, 1.45])
-        with a_ch1:
-            idx_uf = res_a["indice_uf_100"]
-            fig_a = go.Figure()
-            for f in FONDOS:
-                fig_a.add_trace(
-                    go.Scatter(
-                        x=idx_uf.index,
-                        y=idx_uf[f],
-                        mode="lines",
-                        name=f"Fondo {f}",
-                        line=dict(color=COLORES_FONDOS[f], width=2.3),
-                    )
-                )
-            fig_a.add_hline(y=100, line_dash="dot", line_color="rgba(255,255,255,0.4)")
-            fig_a.update_layout(
-                title=dict(
-                    text=f"Evolución Acumulada Real UF (Base 100 = {res_a['f_inicio']:%d-%m-%Y})",
-                    x=0.01,
-                    xanchor="left",
-                    font=dict(size=15),
-                ),
-                yaxis_title="Índice Base 100 (UF)",
-                template="plotly_dark",
-                height=420,
-                margin=dict(l=50, r=20, t=48, b=68),
-                legend=dict(orientation="h", yanchor="top", y=-0.16, xanchor="center", x=0.5),
-                hovermode="x unified",
-            )
-            st.plotly_chart(fig_a, width="stretch", theme=None)
-
-        with a_ch2:
-            st.markdown("**📋 Desglose Mensual Real UF (%) en el Año**")
-            tbm = res_a["tabla_meses"]
-            cols_f = [f"Fondo {f}" for f in FONDOS]
-            st.dataframe(
-                tbm.style.format({c: "{:+.2f}%" for c in cols_f}).map(_color_signed, subset=cols_f),
-                width="stretch",
-                hide_index=True,
-                height=420,
-            )
+tabs = st.tabs(TABS, key="main_tabs", on_change="rerun")
+for index, tab in enumerate(tabs):
+    if not tab.open:
+        continue
+    with tab:
+        try:
+            if index == 0:
+                render_market(cutoff)
+            elif index in (1, 2, 3):
+                render_funds(cutoff, {1: "diario", 2: "mensual", 3: "anual"}[index])
+            elif index == 4:
+                import context_ui
+                context_ui.render_context(cutoff)
+            else:
+                render_afps(cutoff)
+        except Exception as exc:
+            st.error("Esta sección no pudo completarse con los datos de la consulta. Las demás secciones siguen disponibles.")
+            with st.expander("Detalle para diagnóstico"):
+                st.code(f"{type(exc).__name__}: {exc}")
