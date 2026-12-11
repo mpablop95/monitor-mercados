@@ -193,7 +193,7 @@ def render_fund_results(result, label):
 
 def render_drivers(result, first, last):
     st.subheader(f"Referencias del período: {first:%d-%m-%Y} a {last:%d-%m-%Y}")
-    st.caption("Las tablas muestran los cierres utilizados para comparar. Los rezagos y el alcance del cálculo se detallan en la metodología; no equivalen a contribuciones observadas de la cartera.")
+    st.caption("Las referencias parten de los mismos cierres de los fondos. Cada fila muestra sus fechas efectivas: las series externas usan T−1 como referencia orientativa y, si no hay una observación nueva, la variación queda como N/D. No son aportes medidos en las carteras.")
     left, right = st.columns(2)
     with left:
         st.markdown("**Bolsas, divisas y materias primas**")
@@ -225,7 +225,10 @@ def render_funds(cutoff, mode):
         quality_panel(bundle, cutoff)
         return
     if mode == "diario":
-        selected = st.selectbox("Día publicado por la Superintendencia de Pensiones", list(days[1:])[::-1], format_func=lambda d: d.strftime("%d-%m-%Y"), key="fund_day")
+        default_day = sp_data.ultimo_dia_comparable(bundle)
+        options = list(days[1:])[::-1]
+        default_index = options.index(default_day) if default_day in options else 0
+        selected = st.selectbox("Día publicado por la Superintendencia de Pensiones", options, index=default_index, format_func=lambda d: d.strftime("%d-%m-%Y"), key="fund_day")
         result = sp_data.resumen_dia(selected, sp_data.cortar_bundle(bundle, selected))
         history = bundle["ret_uf_diario"].loc[:selected].tail(20).iloc[::-1].copy()
         history.index = history.index.strftime("%d-%m-%Y")
@@ -256,6 +259,30 @@ def render_funds(cutoff, mode):
     st.caption(f"Cierres efectivos: {first:%d-%m-%Y} → {last:%d-%m-%Y} · Corte solicitado: {cutoff:%d-%m-%Y} · Consulta: {stamp(bundle.get('fetched_at'))}")
     if result.get("estado_periodo") == "Parcial":
         st.warning("La fuente no cubre el cierre de este período. Se muestra únicamente el tramo disponible.")
+    pending = ""
+    if mode == "diario":
+        latest = days[-1]
+    else:
+        period_format = "%Y%m" if mode == "mensual" else "%Y"
+        candidates = days[days.strftime(period_format) == last.strftime(period_format)]
+        latest = candidates[-1] if len(candidates) else last
+    latest_complete = sp_data.ultimo_dia_comparable(bundle)
+    if latest > last and (mode != "diario" or last == latest_complete):
+        coverage = bundle.get("cobertura_afps", pd.DataFrame())
+        detail = ""
+        if latest in coverage.index:
+            counts = coverage.loc[latest].dropna()
+            if not counts.empty:
+                detail = " Cobertura para el cálculo: " + ", ".join(f"{f} {v:.0f}%" for f, v in counts.items()) + "."
+        pending = (f"La SP ya tiene datos al {latest:%d-%m-%Y}, pero no permiten calcular todos los fondos. "
+                   f"Se muestra el último cierre comparable del tramo ({last:%d-%m-%Y})." + detail)
+        st.info(pending)
+    elif not any(pd.notna(v) for v in result["r_nom"].values()):
+        pending = "No hay cobertura suficiente para calcular rentabilidades en estos cierres. Las referencias de mercado se muestran solo como contexto."
+        st.info(pending)
+    elif not any(pd.notna(v) for v in result["r_uf"].values()):
+        pending = "El retorno nominal está disponible, pero los datos del tramo no permiten calcular el retorno real en UF."
+        st.info(pending)
     render_fund_results(result, label)
     render_drivers(result, first, last)
     if mode == "anual":
@@ -274,7 +301,7 @@ def render_funds(cutoff, mode):
     display_table(history, pct_columns=[f"Fondo {f}" for f in FONDOS])
     quality = quality_panel(bundle, last.date())
     export_view("Multifondos " + mode, fund_sections(result, history, quality),
-                metadata(bundle, cutoff, Período=str(selected), Inicio=str(first.date()), Fin=str(last.date())))
+                metadata(bundle, cutoff, Período=str(selected), Inicio=str(first.date()), Fin=str(last.date()), **({"Estado de los datos SP": pending} if pending else {})))
     export_history = history.rename(columns={f"Fondo {f}": f"Fondo {f} · real UF (%)" for f in FONDOS})
     st.download_button("Descargar tabla de rentabilidades (CSV)", csv_bytes(export_history), f"multifondos_{mode}_{last:%Y%m%d}.csv", "text/csv", on_click="ignore", key=f"csv_{mode}")
 

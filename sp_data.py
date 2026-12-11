@@ -336,7 +336,7 @@ def _descargar_vc_fondo(fondo: str, anios: list[int], refrescar: bool = False) -
     for a in sorted(set(int(x) for x in anios)):
         destino = out_dir / f"vc_{fondo}_{a}.csv"
         pasado = a < (hoy - dt.timedelta(days=10)).year
-        if refrescar or not destino.exists() or (not pasado and not _es_de_hoy(destino)):
+        if refrescar or not destino.exists() or (not pasado and not _es_reciente(destino, minutos=5)):
             try:
                 r = requests.get(
                     URL_VALORES_CUOTA.format(a=a, f=fondo, hoy=hoy.strftime("%Y%m%d")),
@@ -1090,6 +1090,21 @@ def _retornos_tramo(f0: pd.Timestamp, f1: pd.Timestamp, bundle: dict) -> tuple[d
     return r_nom, r_uf
 
 
+def ultimo_dia_comparable(bundle: dict, fechas=None) -> pd.Timestamp | None:
+    """Última fecha con retornos nominales disponibles para los cinco fondos."""
+    dias = pd.DatetimeIndex(bundle.get("dias_habiles", []) if fechas is None else fechas)
+    nominal = bundle.get("ret_nom_diario", pd.DataFrame()).reindex(index=dias, columns=FONDOS)
+    validos = np.isfinite(nominal) & nominal.gt(-100)
+    candidatos = dias[validos.all(axis=1)]
+    return candidatos.max() if len(candidatos) else None
+
+
+def _cierre_comparable(bundle, dias):
+    """Retrocede solo el extremo del tramo; nunca salta huecos dentro del período."""
+    comparable = ultimo_dia_comparable(bundle, dias)
+    return comparable if comparable is not None else dias[-1]
+
+
 def resumen_dia(fecha_sel: pd.Timestamp, bundle: dict) -> dict | None:
     dias = pd.DatetimeIndex(bundle.get("dias_habiles", []))
     pos = dias.get_indexer([_corte(fecha_sel)])[0]
@@ -1107,7 +1122,7 @@ def resumen_dia(fecha_sel: pd.Timestamp, bundle: dict) -> dict | None:
     }
 
 
-def _fechas_mes(periodo: str, dias: pd.DatetimeIndex, fecha_corte=None) -> tuple[pd.Timestamp | None, pd.Timestamp | None, bool]:
+def _fechas_mes(periodo: str, dias: pd.DatetimeIndex, fecha_corte=None, *, bundle=None) -> tuple[pd.Timestamp | None, pd.Timestamp | None, bool]:
     corte = _corte(fecha_corte)
     dias = pd.DatetimeIndex(dias).sort_values()
     dias = dias[dias <= corte]
@@ -1119,14 +1134,14 @@ def _fechas_mes(periodo: str, dias: pd.DatetimeIndex, fecha_corte=None) -> tuple
     fin_anterior = pd.Timestamp(int(periodo[:4]), int(periodo[4:]), 1) - pd.Timedelta(days=1)
     if not _cierre_suficientemente_proximo(d_ant[-1], fin_anterior):
         return None, None, es_mtd
-    return d_ant[-1], d_mes[-1], es_mtd
+    return d_ant[-1], _cierre_comparable(bundle, d_mes) if bundle is not None else d_mes[-1], es_mtd
 
 
 def resumen_mes(periodo: str, bundle: dict, fecha_corte=None) -> dict | None:
     corte = _corte(fecha_corte if fecha_corte is not None else bundle.get("fecha_corte"))
     datos = cortar_bundle(bundle, corte)
     dias = datos["dias_habiles"]
-    f0, f1, es_mtd = _fechas_mes(periodo, dias, corte)
+    f0, f1, es_mtd = _fechas_mes(periodo, dias, corte, bundle=datos)
     if f0 is None or f1 is None:
         return None
     r_nom, r_uf = _retornos_tramo(f0, f1, datos)
@@ -1136,7 +1151,7 @@ def resumen_mes(periodo: str, bundle: dict, fecha_corte=None) -> dict | None:
     etiqueta = f"{'MTD' if es_mtd else 'Mes parcial' if estado == 'Parcial' else 'Mes'} {nombre_mes(periodo)} (dato al {f1:%d-%m-%Y})"
     hist_rows = []
     for p in [mes_mas(periodo, -k) for k in range(11, -1, -1)]:
-        fa, fb, mtd = _fechas_mes(p, dias, corte)
+        fa, fb, mtd = _fechas_mes(p, dias, corte, bundle=datos)
         if fa is not None and fb is not None:
             _, retorno = _retornos_tramo(fa, fb, datos)
             estado_mes = _estado_periodo(p, fb, corte)
@@ -1167,7 +1182,7 @@ def resumen_anual(modo: str, bundle: dict, fecha_corte=None) -> dict | None:
         return None
     if not _cierre_suficientemente_proximo(anterior[-1], pd.Timestamp(anio - 1, 12, 31)):
         return None
-    f_inicio, f_fin = anterior[-1], actuales[-1]
+    f_inicio, f_fin = anterior[-1], _cierre_comparable(datos, actuales)
     es_ytd = anio == corte.year
     estado = _estado_periodo(str(anio), f_fin, corte, anual=True)
     etiqueta = f"{'YTD' if es_ytd else 'Año parcial' if estado == 'Parcial' else 'Año'} {anio} (dato al {f_fin:%d-%m-%Y})"
@@ -1188,7 +1203,7 @@ def resumen_anual(modo: str, bundle: dict, fecha_corte=None) -> dict | None:
         idx_uf.loc[sub_dias[1:], fondo] = (1.0 + ret[fondo] / 100.0).cumprod(skipna=False) * 100.0
     filas = []
     for periodo in lista_meses(f"{anio}01", f"{anio}{f_fin.month:02d}"):
-        fa, fb, mtd = _fechas_mes(periodo, dias, corte)
+        fa, fb, mtd = _fechas_mes(periodo, dias, corte, bundle=datos)
         if fa is None or fb is None:
             continue
         _, retorno = _retornos_tramo(fa, fb, datos)
